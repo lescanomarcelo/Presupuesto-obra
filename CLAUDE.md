@@ -66,14 +66,21 @@ Medido sobre un plano real (`julian_sol.dxf`, AutoCAD 2018, 345 entidades):
   7 elementos detectados en un plano real, el autor identificó 5 como muebles
   (2 camas, 1 bacha, 4 accesorios) y solo **1 era presupuestable**: un hatch de
   13,14 m² de piso.
-- **`$EXTMIN`/`$EXTMAX` tampoco es confiable.** En ese plano el header declara
-  15,9 × 25,8, pero hay entidades a **2.500 unidades** de distancia que no cubre.
-  Calcular la extensión recorriendo la geometría, no leyéndola del header.
-- **Hay entidades basura fuera del plano, y se cuentan como obra.** Los 12
-  bloques `puerta 2` están **todos afuera** del área dibujada —el autor no los ve
-  en su plano— y se habrían presupuestado como 12 carpinterías. Regla:
-  **detectar el cúmulo principal de geometría y marcar lo que cae lejos.** En ese
-  plano, 255 `LINE` + 10 `INSERT` están juntas y **17 `INSERT` están lejos**.
+- **El punto de inserción de un bloque MIENTE sobre dónde está dibujado.** Un
+  `INSERT` guarda un punto, pero la geometría del bloque puede estar dibujada
+  lejos de su propio origen: en el plano de prueba, los 12 bloques `puerta 2`
+  declaran un `insert` a **315 unidades** del dibujo y su geometría cae
+  **adentro**, a 6 m del centro. Leer `e.dxf.insert` y descartar por distancia
+  tiraba **17 bloques reales, las 12 puertas incluidas**. La posición se
+  pregunta siempre con `ezdxf.bbox.extents([e])`, que resuelve base point,
+  rotación y escala. (Esta regla reemplaza a la anterior, que decía que esos
+  bloques eran basura fuera del plano: era falsa, y la medición está en
+  `tools/prueba_geometria.py`.)
+- **`$EXTMIN`/`$EXTMAX` no se lee igual.** Calcular la extensión recorriendo la
+  geometría con `ezdxf.bbox.extents()`. En este plano coincide con el header,
+  pero sólo porque nada estaba realmente afuera.
+- **La basura fuera del dibujo existe, pero se marca, no se descarta**, y la
+  distancia se mide **sobre la geometría real**, nunca sobre un atributo.
 - **Emparejar caras: lo que se reserva es el TRAMO, no la línea.** Una cara larga
   es cara de varios muros a lo largo de su recorrido. Y el emparejamiento
   **mutuo** (A es el mejor de B y B el de A) pierde muros reales: medido, 28 de
@@ -95,6 +102,28 @@ Medido sobre un plano real (`julian_sol.dxf`, AutoCAD 2018, 345 entidades):
   heurísticas no alcanzaron: faltan muros y sobra el borde de una pileta. Cada
   vez que la heurística y el usuario no coincidieron, tenía razón el usuario. No
   seguir afinando a ciegas: lo cierra el configurador (§3 del plan).
+- **El área de un HATCH no se calcula a mano.** La fórmula del zapato sobre
+  `path.vertices` devolvió **cero en 8 de 24 hatches** del plano real —uno de
+  ellos de 11,44 m²— porque los hatches de borde curvo son `EdgePath` y no
+  tienen `vertices`; y suma las islas en vez de restarlas. Se usa
+  `ezdxf.path.from_hatch()` para aplanar cualquier borde y shapely para restar
+  los agujeros: **58,66 m² a mano contra 71,71 m² bien, un 22 % de diferencia**.
+  La API `paths.external_paths()[0].area` de ezdxf **devolvió 0,00 en los 24**.
+- **Para cerrar recintos sirve shapely, no `edgeminer`.** `ezdxf.edgeminer`
+  conecta aristas **sólo por sus extremos** —su documentación dice que las
+  intersecciones "no se conocen y no se pueden calcular"— y en un plano donde
+  las caras de muro se cruzan en las esquinas encontró 29 ciclos por 40,72 m².
+  `shapely.node()` + `polygonize()` nodifica primero y dio **15 recintos,
+  57,68 m²**, con los ambientes principales bien. Los dos corren en milisegundos.
+- **Recinto o pedazo de muro se distingue con `2·área/perímetro`, no con
+  `minimum_width`**, que se calcula sobre la envolvente convexa: el contorno
+  perimetral del plano da `minimum_width` **14,46 m** —parece un ambiente
+  enorme— y `2A/P` da **0,199**, que es su espesor de muro real. Para *medir* el
+  espesor de un pedazo convexo, al revés, `minimum_width` es más preciso.
+- **No alcanza con leer `LINE`.** `ezdxf.path.make_path()` aplana polilíneas,
+  arcos, elipses y splines a segmentos, y `edgesmith.is_closed_entity()` separa
+  los contornos cerrados —que son áreas directas— de los abiertos. En el plano
+  de prueba aparecen así 7 contornos cerrados (8,04 m²) que antes no se veían.
 - **Los muros son `LINE` sueltas, no polilíneas.** 255 líneas, mediana 0,80, y la
   detección automática **no encontró ni un muro**. Medir longitud exige
   **emparejar las dos caras** de cada muro. Es la pieza más importante del lector
@@ -160,9 +189,11 @@ está mal. Solo `ui/` necesita Qt.
 ```
 PLAN.md                 documento maestro, 17 secciones. §17 es la errata
 CLAUDE.md               este archivo
+configurador.py         LA APP: un solo archivo, el cómputo asistido sobre DXF
 seed/                   catálogo base: 14 rubros, 15 ítems, 34 insumos, 67 APU
-tools/                  5 herramientas de verificación, solo stdlib + libs del stack
+tools/                  herramientas de verificación, solo stdlib + libs del stack
 ejemplos/villa-giardino/ modelo real de Revit + sus salidas = test de regresión
+ejemplos/julian-sol/    plano real de AutoCAD = test de regresión del lado DXF
 ```
 
 ## Cómo correr las herramientas
@@ -175,9 +206,15 @@ python tools/prueba_cadena.py                          # cómputo -> APU -> desp
 python tools/prueba_ifc.py                             # 4 casos de IFC, debe decir TODO OK
 python tools/analizar_ifc.py <archivo.ifc> --geom      # analiza un IFC real
 python tools/planta_ifc.py <archivo.ifc> "Nivel 0"     # planta en SVG
+python tools/prueba_geometria.py [plano.dxf]           # recintos, hatches, bloques
 ```
 
-Los valores esperados están en `ejemplos/villa-giardino/README.md`.
+```bash
+python configurador.py [plano.dxf]                     # la app: computo asistido
+```
+
+Los valores esperados están en `ejemplos/villa-giardino/README.md` y en
+`ejemplos/julian-sol/README.md`.
 
 ## Qué NO commitear
 
@@ -202,8 +239,12 @@ fuentes que funcionan.
 
 ## Próximo paso
 
-**Etapa 0 y 0b**: esqueleto del proyecto y "proyecto = carpeta". Después la
-etapa 1, el visor DXF, que es el hito que valida el enfoque con planos reales.
-De los dos lectores, **el DXF es el que todavía no se probó con nada real** y es
-el que concentra los dos riesgos más altos del plan: planos sin convención de
-capas y polilíneas no cerradas.
+**Que Marcelo abra `configurador.py` con un plano suyo y diga qué está mal.**
+Es lo único que no se puede verificar acá: si los recintos que la app cierra
+son los ambientes que él ve. Todo lo demás —61 muros, 157,94 m, las áreas, los
+vanos— está medido contra `ejemplos/julian-sol/`.
+
+Después, por orden: el alto de los vanos por tipo de carpintería editable en la
+app (hoy son constantes en `VANOS`), y recién entonces las etapas 0 y 0b del
+plan —esqueleto y "proyecto = carpeta"— para que el configurador deje de ser un
+archivo suelto y pase a ser la app.

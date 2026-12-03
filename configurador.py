@@ -24,7 +24,11 @@ import statistics
 import sys
 
 import ezdxf
-from ezdxf import recover
+from ezdxf import bbox, edgesmith, path, recover
+
+import shapely
+from shapely.geometry import LineString, Polygon
+from shapely.ops import unary_union
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
@@ -45,8 +49,15 @@ ITEMS = [
     ("08.02", "Zócalo cerámico", "m"),
     ("13.01", "Pintura látex interior", "m2"),
     ("13.02", "Pintura látex exterior", "m2"),
+    ("14.01", "Puerta placa — vano a descontar", "u"),
+    ("14.02", "Ventana — vano a descontar", "u"),
+    ("14.03", "Puerta de entrada — vano a descontar", "u"),
 ]
 ALTURA_DEFECTO = 2.60   # para pasar de metros lineales de muro a m2
+
+# Un vano no se cuenta como mamposteria: se resta. La altura sale del tipo de
+# carpinteria, el ancho de la geometria real del bloque en el plano.
+VANOS = {"14.01": 2.05, "14.02": 1.20, "14.03": 2.05}
 
 # ───────────────────────────── lectura del DXF ─────────────────────────────
 UNIDADES = {0: "sin definir", 1: "pulgadas", 2: "pies", 4: "milímetros",
@@ -97,47 +108,189 @@ def deduplicar(lineas, tol=0.001):
     return out, rep
 
 
-def leer_geometria(doc, lejania=40.0):
-    """Lineas del cumulo principal. Lo que cae lejos es basura: en un plano real
-    habia 12 bloques 'puerta' fuera del dibujo que se habrian presupuestado."""
-    msp = doc.modelspace()
-    crudas = []
-    for e in msp.query("LINE"):
-        a = (e.dxf.start.x, e.dxf.start.y)
-        b = (e.dxf.end.x, e.dxf.end.y)
-        if math.dist(a, b) > 1e-9:
-            crudas.append((a, b))
-    if not crudas:
-        return [], [], [], 0, 0
-    xs = [p[0] for a, b in crudas for p in (a, b)]
-    ys = [p[1] for a, b in crudas for p in (a, b)]
-    cx, cy = statistics.median(xs), statistics.median(ys)
-    cerca, lejos = [], 0
-    for a, b in crudas:
-        if max(abs(a[0] - cx), abs(a[1] - cy), abs(b[0] - cx), abs(b[1] - cy)) <= lejania:
-            cerca.append((a, b))
-        else:
-            lejos += 1
-    cerca, rep = deduplicar(cerca)
+# Entidades lineales que pueden ser un muro, un contorno o un mueble. El plano
+# de prueba las dibuja con LINE, pero no hay ninguna garantia de eso.
+LINEALES = "LINE LWPOLYLINE POLYLINE ARC ELLIPSE SPLINE"
+APLANADO = 0.02          # metros de error al convertir un arco en segmentos
 
+
+def caja_real(e, cache=None):
+    """Donde esta DIBUJADA una entidad, que no es donde dice su punto de
+    insercion. Medido: los 12 bloques 'puerta 2' de un plano real declaran un
+    insert a 2.201 unidades del dibujo y su geometria cae ADENTRO, porque el
+    bloque esta dibujado lejos de su propio origen. Leer el insert y descartar
+    por distancia tira 12 puertas de verdad."""
+    try:
+        c = bbox.extents([e], fast=True, cache=cache)
+        return c if c.has_data else None
+    except Exception:
+        return None
+
+
+def segmentos_de(e, dist=APLANADO):
+    """Cualquier entidad lineal convertida a segmentos rectos. ezdxf.path
+    aplana arcos, elipses y splines; para una LINE devuelve la linea exacta."""
+    try:
+        pts = [(v.x, v.y) for v in path.make_path(e).flattening(dist)]
+    except Exception:
+        return []
+    return [(a, b) for a, b in zip(pts, pts[1:]) if math.dist(a, b) > 1e-9]
+
+
+def es_cerrada(e):
+    try:
+        return bool(edgesmith.is_closed_entity(e))
+    except Exception:
+        return False
+
+
+def area_hatch(h):
+    """Area de un HATCH con sus islas RESTADAS y sus bordes curvos aplanados.
+    La formula a mano que habia antes contaba cada borde por separado y
+    descartaba los hatches de borde curvo: en el plano de prueba devolvia CERO
+    en 8 de 24 hatches, uno de ellos de 11,44 m2."""
+    anillos = []
+    try:
+        caminos = path.from_hatch(h)
+    except Exception:
+        return None
+    for c in caminos:
+        pts = [(v.x, v.y) for v in c.flattening(0.001)]
+        if len(pts) <= 2:
+            continue
+        g = Polygon(pts)
+        if not g.is_valid:
+            g = shapely.make_valid(g)
+        if g.area > 1e-9:
+            anillos.append(g)
+    if not anillos:
+        return None
+    anillos.sort(key=lambda g: -g.area)
+    total = anillos[0]
+    for isla in anillos[1:]:
+        total = total.symmetric_difference(isla) if total.contains(isla) \
+            else total.union(isla)
+    return total
+
+
+def poligono_de(e):
+    """Una entidad cerrada (polilinea, circulo, elipse) como poligono medible."""
+    try:
+        pts = [(v.x, v.y) for v in path.make_path(e).flattening(APLANADO)]
+        if len(pts) <= 2:
+            return None
+        g = Polygon(pts)
+        if not g.is_valid:
+            g = shapely.make_valid(g)
+        if g.geom_type == "MultiPolygon":
+            g = max(g.geoms, key=lambda x: x.area)
+        return g if g.geom_type == "Polygon" and g.area > 0 else None
+    except Exception:
+        return None
+
+
+def contorno(g):
+    """Puntos del borde exterior, para dibujar."""
+    g = g if g.geom_type == "Polygon" else max(g.geoms, key=lambda x: x.area)
+    return [(x, y) for x, y in g.exterior.coords]
+
+
+def cerrar_recintos(lineas, esp_max=0.35):
+    """Cierra los ambientes que las lineas delimitan. shapely nodifica primero,
+    asi que cierra aunque dos lineas se crucen sin compartir extremo —que es lo
+    que pasa en las esquinas de un plano— y por eso no sirve edgeminer, que
+    conecta solo por extremos (lo dice su documentacion).
+
+    Devuelve (recintos, lonjas). Una lonja es un pedazo de muro: 2*area sobre
+    perimetro da su espesor, y a diferencia de minimum_width acierta tambien en
+    los contornos con forma de anillo (medido: 0,199 contra 14,46)."""
+    if not lineas:
+        return [], []
+    red = unary_union([LineString([a, b]) for a, b in lineas])
+    recintos, lonjas = [], []
+    for g in shapely.polygonize([red]).geoms:
+        per = g.exterior.length
+        if per <= 0:
+            continue
+        esbeltez = 2 * g.area / per
+        if esbeltez <= esp_max:
+            try:
+                ancho = shapely.minimum_width(g).length
+            except Exception:
+                ancho = esbeltez
+            lonjas.append(dict(pts=contorno(g), area=g.area,
+                               espesor=ancho if ancho <= 0.60 else esbeltez))
+        else:
+            recintos.append(dict(pts=contorno(g), area=g.area, perim=per))
+    recintos.sort(key=lambda r: -r["area"])
+    return recintos, lonjas
+
+
+def leer_geometria(doc, lejania=40.0):
+    """Todo lo que el plano tiene para medir. Lo que cae lejos del dibujo se
+    marca, no se descarta, y la distancia se mide sobre la geometria real."""
+    msp = doc.modelspace()
+    cache = bbox.Cache()          # las mismas entidades se miden dos veces
+
+    # ── lo que esta lejos de verdad ──
+    cajas = []
+    for e in msp:
+        c = caja_real(e, cache)
+        if c is not None:
+            cajas.append((e, c))
+    if cajas:
+        cx = statistics.median([(c.extmin.x + c.extmax.x) / 2 for _, c in cajas])
+        cy = statistics.median([(c.extmin.y + c.extmax.y) / 2 for _, c in cajas])
+    else:
+        cx = cy = 0.0
+    lejos_de = {}
+    for e, c in cajas:
+        m = max(abs(c.extmin.x - cx), abs(c.extmax.x - cx),
+                abs(c.extmin.y - cy), abs(c.extmax.y - cy))
+        lejos_de[id(e)] = m > lejania
+
+    # ── entidades lineales: LINE, pero tambien polilineas, arcos y splines ──
+    crudas, cerradas, lejos, de_polilinea = [], [], 0, 0
+    for e in msp.query(LINEALES):
+        if lejos_de.get(id(e)):
+            lejos += 1
+            continue
+        if es_cerrada(e):
+            g = poligono_de(e)
+            if g is not None and g.area > 0.05:
+                cerradas.append(dict(pts=contorno(g), area=g.area,
+                                     perim=g.exterior.length,
+                                     tipo_dxf=e.dxftype()))
+                continue
+        segs = segmentos_de(e)
+        if e.dxftype() != "LINE":
+            de_polilinea += len(segs)
+        crudas.extend(segs)
+    cerca, rep = deduplicar(crudas)
+
+    # ── hatches, con islas restadas ──
     hatches = []
     for h in msp.query("HATCH"):
-        for p in h.paths:
-            v = getattr(p, "vertices", None)
-            if v and len(v) > 2:
-                pts = [(x[0], x[1]) for x in v]
-                area = abs(sum(pts[i][0] * pts[(i + 1) % len(pts)][1]
-                               - pts[(i + 1) % len(pts)][0] * pts[i][1]
-                               for i in range(len(pts)))) / 2
-                if area > 0.05:
-                    hatches.append(dict(pts=pts, area=area,
-                                        patron=str(h.dxf.get("pattern_name", "?"))))
+        if lejos_de.get(id(h)):
+            continue
+        g = area_hatch(h)
+        if g is not None and g.area > 0.05:
+            hatches.append(dict(pts=contorno(g), area=g.area,
+                                patron=str(h.dxf.get("pattern_name", "?"))))
+
+    # ── bloques, ubicados por su geometria ──
     inserts = []
     for e in msp.query("INSERT"):
-        p = e.dxf.insert
-        inserts.append(dict(nombre=str(e.dxf.name), pos=(p.x, p.y),
-                            lejos=max(abs(p.x - cx), abs(p.y - cy)) > lejania))
-    return cerca, hatches, inserts, lejos, rep
+        c = caja_real(e, cache)
+        pos = ((c.extmin.x + c.extmax.x) / 2, (c.extmin.y + c.extmax.y) / 2) \
+            if c is not None else (e.dxf.insert.x, e.dxf.insert.y)
+        medida = max(c.size.x, c.size.y) if c is not None else 0.0
+        inserts.append(dict(nombre=str(e.dxf.name), pos=pos, medida=medida,
+                            lejos=bool(lejos_de.get(id(e)))))
+
+    recintos, lonjas = cerrar_recintos(cerca)
+    extra = dict(de_polilinea=de_polilinea, lonjas=lonjas)
+    return cerca, hatches, inserts, lejos, rep, cerradas, recintos, extra
 
 
 def detectar_muros(lineas, esp_min=0.05, esp_max=0.60, solape_min=0.30, tol_ang=1.5):
@@ -235,6 +388,15 @@ def detectar_muros(lineas, esp_min=0.05, esp_max=0.60, solape_min=0.30, tol_ang=
 UMBRAL_SOSPECHOSO = 3   # un espesor que aparece menos de 3 veces es dudoso
 
 
+def _dist_a_segmento(p, a, b):
+    vx, vy = b[0] - a[0], b[1] - a[1]
+    L2 = vx * vx + vy * vy
+    if L2 <= 0:
+        return math.dist(p, a)
+    t = max(0.0, min(1.0, ((p[0] - a[0]) * vx + (p[1] - a[1]) * vy) / L2))
+    return math.dist(p, (a[0] + t * vx, a[1] + t * vy))
+
+
 def co(x, dec=2):
     """Numero con coma decimal: es lo que el usuario lee en su plano."""
     return ("%.*f" % (dec, x)).replace(".", ",")
@@ -245,23 +407,27 @@ class Modelo:
         self.ruta = ruta
         doc = abrir_dxf(ruta)
         self.unidades, factor, self.insunits = resolver_unidades(doc)
-        cerca, hatches, inserts, self.lejos, self.repetidas = leer_geometria(doc)
+        (cerca, hatches, inserts, self.lejos, self.repetidas,
+         cerradas, recintos, self.extra) = leer_geometria(doc)
         if factor != 1.0:
             esc = lambda p: (p[0] * factor, p[1] * factor)
             cerca = [(esc(a), esc(b)) for a, b in cerca]
-            for h in hatches:
-                h["pts"] = [esc(p) for p in h["pts"]]
-                h["area"] *= factor ** 2
+            for g in hatches + cerradas + recintos:
+                g["pts"] = [esc(p) for p in g["pts"]]
+                g["area"] *= factor ** 2
+                if "perim" in g:
+                    g["perim"] *= factor
             for b in inserts:
                 b["pos"] = esc(b["pos"])
+                b["medida"] *= factor
         self.lineas = cerca
         self.elementos = []
         self.grupos = {}          # clave -> dict(titulo, unidad, item, orden)
-        self._cargar(detectar_muros(cerca), hatches, inserts)
+        self._cargar(detectar_muros(cerca), hatches, inserts, cerradas, recintos)
         self.cargar_json()
 
     # ---- construccion ----
-    def _cargar(self, muros, hatches, inserts):
+    def _cargar(self, muros, hatches, inserts, cerradas=(), recintos=()):
         freq = collections.Counter(round(m["espesor"], 2) for m in muros)
         for m in muros:
             esp = round(m["espesor"], 2)
@@ -271,9 +437,16 @@ class Modelo:
         for h in hatches:
             self.agregar(dict(tipo="hatch", pts=h["pts"], cant=h["area"],
                               patron=h["patron"]))
+        for c in cerradas:
+            self.agregar(dict(tipo="cerrada", pts=c["pts"], cant=c["area"],
+                              perim=c["perim"], tipo_dxf=c["tipo_dxf"]))
+        for r in recintos:
+            self.agregar(dict(tipo="recinto", pts=r["pts"], cant=r["area"],
+                              perim=r["perim"]))
         for b in sorted(inserts, key=lambda b: (b["lejos"], b["nombre"])):
             self.agregar(dict(tipo="bloque", nombre=b["nombre"], cant=1,
-                              pos=b["pos"], lejos=b["lejos"]))
+                              pos=b["pos"], medida=b.get("medida", 0.0),
+                              lejos=b["lejos"]))
 
     def agregar(self, el):
         el.setdefault("descartado", False)
@@ -301,7 +474,12 @@ class Modelo:
                     "Muros " + co(el["espesor"]) + " m", "m")
         if el["tipo"] == "hatch":
             return "hatch_" + el["patron"], "Hatches «%s»" % el["patron"], "m2"
-        suf = " (fuera del plano)" if el["lejos"] else ""
+        if el["tipo"] == "cerrada":
+            return ("cerrada_" + el["tipo_dxf"],
+                    "Contornos cerrados (%s)" % el["tipo_dxf"].lower(), "m2")
+        if el["tipo"] == "recinto":
+            return "recintos", "Recintos cerrados por los muros", "m2"
+        suf = " (fuera del dibujo)" if el["lejos"] else ""
         return ("bloque_%s_%d" % (el["nombre"], el["lejos"]),
                 'Bloques «%s»%s' % (el["nombre"], suf), "u")
 
@@ -312,15 +490,51 @@ class Modelo:
     def del_grupo(self, clave):
         return [e for e in self.elementos if e["grupo"] == clave]
 
-    def cantidad(self, clave):
+    def cantidad(self, clave, bruta=False):
         g = self.grupos[clave]
-        n = sum(e["cant"] for e in self.del_grupo(clave) if not e["descartado"])
+        vivos = [e for e in self.del_grupo(clave) if not e["descartado"]]
+        unidad_item = dict((c, u) for c, _, u in ITEMS).get(g["item"], "")
+        if g["unidad"] == "m2" and unidad_item == "m":
+            # un recinto medido en metros es su perimetro: el zocalo
+            return sum(e.get("perim", 0.0) for e in vivos)
+        n = sum(e["cant"] for e in vivos)
         if g["unidad"] == "u":
             return n
-        unidad_item = dict((c, u) for c, _, u in ITEMS).get(g["item"], "")
         if g["unidad"] == "m" and unidad_item == "m2":
-            return n * ALTURA_DEFECTO     # metros lineales de muro -> m2 de cara
-        return n
+            n *= ALTURA_DEFECTO           # metros lineales de muro -> m2 de cara
+            if not bruta:
+                n -= self.vanos().get(clave, 0.0)
+        return max(n, 0.0)
+
+    def vanos(self):
+        """Superficie de puertas y ventanas a descontar, repartida en el grupo
+        de muros donde cae cada una. Sin esto el presupuesto de mamposteria y
+        revoque sale de mas, porque ningun vano se resta.
+
+        El ancho sale de la geometria real del bloque y la altura del tipo de
+        carpinteria que el usuario le asigno. Una carpinteria que no cae sobre
+        ningun muro detectado no se descuenta de nada: se avisa."""
+        por_grupo, self.vanos_huerfanos = {}, []
+        muros = [e for e in self.elementos
+                 if e["tipo"] == "muro" and not e["descartado"]]
+        for el in self.elementos:
+            if el["tipo"] != "bloque" or el["descartado"]:
+                continue
+            alto = VANOS.get(self.grupos[el["grupo"]]["item"])
+            if not alto or not el.get("medida"):
+                continue
+            mejor, dmin = None, float("inf")
+            for m in muros:
+                d = _dist_a_segmento(el["pos"], m["a"], m["b"])
+                if d < dmin:
+                    mejor, dmin = m, d
+            if mejor is None or dmin > mejor["espesor"] + 0.40:
+                self.vanos_huerfanos.append(el)
+                continue
+            ancho = min(el["medida"], mejor["cant"])
+            por_grupo[mejor["grupo"]] = por_grupo.get(mejor["grupo"], 0.0) \
+                + ancho * alto
+        return por_grupo
 
     def unidad_salida(self, clave):
         u = dict((c, u) for c, _, u in ITEMS).get(self.grupos[clave]["item"], "")
@@ -346,6 +560,9 @@ class Modelo:
             return "muro|%s|%s|%.2f" % (p[0], p[1], el["espesor"])
         if el["tipo"] == "hatch":
             return "hatch|%s|%.3f" % (el["patron"], el["cant"])
+        if el["tipo"] in ("cerrada", "recinto"):
+            x, y = el["pts"][0]
+            return "%s|%.3f|%.3f|%.3f" % (el["tipo"], x, y, el["cant"])
         return "bloque|%s|%.3f|%.3f" % (el["nombre"], el["pos"][0], el["pos"][1])
 
     def guardar_json(self):
@@ -392,13 +609,15 @@ class Modelo:
             if not vivos:
                 continue
             desc = dict((c, d) for c, d, _ in ITEMS)[g["item"]]
+            bruta = self.cantidad(clave, bruta=True)
+            neta = self.cantidad(clave)
             filas.append([g["item"], desc, self.unidad_salida(clave),
-                          co(self.cantidad(clave)),
+                          co(bruta), co(bruta - neta), co(neta),
                           len(vivos), g["titulo"]])
         with open(ruta, "w", encoding="utf-8-sig", newline="") as f:
             w = csv.writer(f, delimiter=";")
-            w.writerow(["item", "descripcion", "unidad", "cantidad",
-                        "elementos", "origen"])
+            w.writerow(["item", "descripcion", "unidad", "bruta", "vanos",
+                        "cantidad", "elementos", "origen"])
             w.writerows(filas)
         return ruta, filas
 
@@ -466,12 +685,14 @@ class Lienzo(QtWidgets.QGraphicsView):
                 x, y = el["pos"]
                 it = self.escena.addEllipse(x - 0.12, y - 0.12, 0.24, 0.24,
                                             pen, QtGui.QBrush(br))
-            elif el["tipo"] == "hatch":
+            elif el["tipo"] in ("hatch", "cerrada", "recinto"):
                 poly = QtGui.QPolygonF([QtCore.QPointF(*p) for p in el["pts"]])
                 br = QtGui.QColor(col)
-                br.setAlpha(60)
+                br.setAlpha(25 if el["tipo"] == "recinto" else 60)
                 pen = QtGui.QPen(col)
                 pen.setCosmetic(True)
+                if el["tipo"] == "recinto":
+                    pen.setStyle(QtCore.Qt.DotLine)
                 it = self.escena.addPolygon(poly, pen, QtGui.QBrush(br))
             if it is not None:
                 it.setFlag(QtWidgets.QGraphicsItem.ItemIsSelectable)
@@ -664,8 +885,13 @@ class Ventana(QtWidgets.QMainWindow):
                         " · a mano" if e["manual"] else "")
                 elif e["tipo"] == "hatch":
                     txt = co(e["cant"]) + " m²"
+                elif e["tipo"] in ("cerrada", "recinto"):
+                    txt = "%s m² · perímetro %s m" % (co(e["cant"]),
+                                                      co(e.get("perim", 0.0)))
                 else:
                     txt = "en %s , %s" % (co(e["pos"][0], 1), co(e["pos"][1], 1))
+                    if e.get("medida"):
+                        txt += " · %s m" % co(e["medida"])
                 hijo = QtWidgets.QTreeWidgetItem([txt, "", "", ""])
                 hijo.setData(0, QtCore.Qt.UserRole, ("elem", e["id"]))
                 hijo.setFlags(hijo.flags() | QtCore.Qt.ItemIsUserCheckable)
@@ -683,12 +909,19 @@ class Ventana(QtWidgets.QMainWindow):
                    if m.unidad_salida(k) == "m2")
         sin = [g["titulo"] for k, g in m.grupos_ordenados() if not g["item"]
                and any(not e["descartado"] for e in m.del_grupo(k))]
+        vanos = m.vanos()
+        aviso = ""
+        if vanos:
+            aviso = "<br>Vanos descontados: <b>%s m²</b>" % co(sum(vanos.values()))
+            if m.vanos_huerfanos:
+                aviso += " · %d carpinterías no caen sobre ningún muro" \
+                    % len(m.vanos_huerfanos)
         self.pie.setText(
             "<b>%d muros · %s m</b> lineales · %s m² asignados.<br>%s" % (
                 len(muros), co(sum(e["cant"] for e in muros)), co(area),
-                ("Falta elegir el ítem en %d grupos: %s%s" % (
+                (("Falta elegir el ítem en %d grupos: %s%s" % (
                     len(sin), ", ".join(sin[:3]), " …" if len(sin) > 3 else ""))
-                if sin else "Todos los grupos activos tienen ítem."))
+                 if sin else "Todos los grupos activos tienen ítem.") + aviso))
 
     def programar_refresco(self, repintar=False):
         """Nunca reconstruir el arbol DENTRO de una senal suya: Qt borra el

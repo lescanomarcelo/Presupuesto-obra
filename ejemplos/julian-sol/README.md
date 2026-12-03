@@ -73,3 +73,35 @@ python3 tools/detectar_muros.py ejemplos/julian-sol/julian_sol.dxf --svg muros.s
 
 El autor verificó la primera corrida: **los 9 sospechosos eran falsos positivos**
 (un placard, el borde de una pileta), y **el muro de 25,61 m es perimetral real**.
+
+## Geometría: recintos, hatches y bloques
+
+```
+python3 tools/prueba_geometria.py ejemplos/julian-sol/julian_sol.dxf
+```
+
+Valores de regresión del configurador sobre este plano:
+
+| | |
+|---|---|
+| Muros detectados | **61 · 157,94 m** (18 de 0,20 m con 93,27 m) |
+| Líneas útiles | 259, de las cuales **16 vienen de polilíneas y arcos** |
+| Duplicadas descartadas | 10 |
+| Recintos cerrados | **15 · 57,68 m²**, perímetro total 119,06 m |
+| Hatches | 24 · **71,71 m²** (SOLID 23,81 · GRASS 47,90) |
+| Contornos cerrados | 7 · 8,04 m² |
+| Bloques | 27 inserciones de 12 bloques, **ninguno fuera del dibujo** |
+| Vanos descontados | 17,57 m² en 12 puertas, 2 sin muro asignado |
+
+### Lo que este plano enseñó, medido
+
+| | Mal | Bien |
+|---|---|---|
+| Ubicación de los bloques | por `e.dxf.insert`: 17 "afuera" | por geometría: **0 afuera** |
+| Área de hatches | 58,66 m² (8 en cero) | **71,71 m²** |
+| Cerrar recintos | `edgeminer`: 29 ciclos, 40,72 m² | `shapely`: **15 recintos, 57,68 m²** |
+| Clasificar recinto/muro | `minimum_width`: 14,46 m | `2A/P`: **0,199 m** |
+
+`shapely` deja **141 extremos sueltos**: los vanos de puerta cortan las líneas y
+por ahí se escapan los ambientes. Por eso los recintos son una propuesta más del
+panel, que el autor del plano acepta o descarta, y no una autoridad.
